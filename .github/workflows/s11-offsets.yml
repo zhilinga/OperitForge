@@ -1,0 +1,72 @@
+name: s11-offsets
+on:
+  workflow_dispatch:
+
+jobs:
+  offsets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download boot.elf
+        run: |
+          REF='sp9832e_1h10_gofu-user-9-PPR1.180610.011-43314-release-keys'
+          URL="https://dumps.tadiphone.dev/dumps/sprd/sl8541e_1h10/plain/boot.elf?h=$REF"
+          curl -fL --retry 8 --retry-delay 10 --retry-all-errors \
+               --connect-timeout 30 -m 1500 -o boot.elf "$URL"
+          ls -l boot.elf
+          md5sum boot.elf
+          python3 -c "
+          import struct
+          d=open('boot.elf','rb').read()
+          print('size',len(d))
+          print('magic',d[:4])
+          e_phoff,=struct.unpack('<Q',d[32:40])
+          print('e_phoff',hex(e_phoff),'in_range',e_phoff+112<=len(d))
+          "
+
+      - name: Extract symbols and compute offsets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct, subprocess, sys
+          d = open('boot.elf','rb').read()
+          assert d[:4]==b'\x7fELF', 'not ELF'
+          out = subprocess.run(['nm','boot.elf'], capture_output=True, text=True, errors='ignore').stdout
+          syms={}
+          for line in out.splitlines():
+              p=line.split()
+              if len(p)>=3:
+                  try: syms[p[2]]=int(p[0],16)
+                  except ValueError: pass
+              elif len(p)==2 and p[1] in ('_text','_stext'):
+                  try: syms[p[1]]=int(p[0],16)
+                  except ValueError: pass
+          print(f'[*] 符号总数={len(syms)} 非零={sum(1 for v in syms.values() if v)}')
+          base = syms.get('_text') or syms.get('_stext')
+          if not base:
+              print('[!] 无 _text'); print('\n'.join(out.splitlines()[:20])); sys.exit(1)
+          print(f'[*] _text = 0x{base:x}')
+          want=['modprobe_path','commit_creds','prepare_kernel_cred','init_task','init_cred','selinux_enforcing']
+          mn={'modprobe_path':'OFF_MODPROBE_PATH','commit_creds':'OFF_COMMIT_CREDS',
+              'init_task':'OFF_INIT_TASK','init_cred':'OFF_INIT_CRED',
+              'selinux_enforcing':'OFF_SELINUX_ENFORCING','prepare_kernel_cred':'OFF_PREPARE_KERNEL_CRED'}
+          L=[f'_text = 0x{base:x}']; M=['/* 自动生成 */']
+          for n in want:
+              if n in syms:
+                  L.append(f'{n:22s} = 0x{syms[n]:x}   OFF_{n.upper()} = 0x{syms[n]-base:x}')
+                  if n in mn: M.append(f'#define {mn[n]:<22} 0x{syms[n]-base:x}ULL')
+              else:
+                  L.append(f'{n:22s} = (未导出/被裁)')
+          L+=['']+M
+          txt='\n'.join(L)
+          open('offsets_values.txt','w').write(txt+'\n')
+          print('===== RESULT ====='); print(txt)
+          PY
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f offsets_values.txt ]; then
+            { echo '## sl8541e_1h10 offsets'; echo '```'; cat offsets_values.txt; echo '```'; } >> $GITHUB_STEP_SUMMARY
+          fi
+          ls -l
